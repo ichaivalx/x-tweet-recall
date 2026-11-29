@@ -710,3 +710,67 @@ test("Feed 重复交互被合并后，不会把合并偏差拖到一分钟以上
     "2026-07-01T08:01:40.000Z"
   ]);
 });
+
+test("Feed 点击和随后进入推文页同时保存时，不会把已抓到的正文覆盖成空", async () => {
+  const key = "xRecall:tweet:24680";
+  const storedItems = {};
+  let routeCheck = null;
+  const sandbox = {
+    XTweetRecall: shared,
+    URL,
+    Date,
+    console,
+    queueMicrotask,
+    window: {
+      location: { href: "https://x.com/home" },
+      setInterval(callback) {
+        routeCheck = callback;
+        return 1;
+      },
+      setTimeout() {
+        return 1;
+      },
+      clearTimeout() {}
+    },
+    document: {
+      documentElement: {},
+      querySelectorAll() {
+        return [];
+      }
+    },
+    MutationObserver: class MutationObserver {
+      observe() {}
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(storageKey) {
+            await new Promise((resolve) => setImmediate(resolve));
+            return { [storageKey]: storedItems[storageKey] };
+          },
+          async set(items) {
+            await new Promise((resolve) => setImmediate(resolve));
+            Object.assign(storedItems, items);
+          }
+        }
+      }
+    }
+  };
+  vm.runInNewContext(recorderScript, sandbox, { filename: "recorder.js" });
+  const route = shared.parseTweetRoute("https://x.com/example/status/24680");
+
+  const feedSave = sandbox.XRecallRecorder.recordContext({
+    route,
+    details: { author: "Example", handle: "example", text: "Feed 里的正文", media: [] }
+  });
+  sandbox.window.location.href = "https://x.com/example/status/24680";
+  routeCheck();
+  await feedSave;
+  for (let index = 0; index < 10; index += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  assert.equal(storedItems[key].author, "Example");
+  assert.equal(storedItems[key].text, "Feed 里的正文");
+  assert.equal(storedItems[key].visits.length, 1);
+});

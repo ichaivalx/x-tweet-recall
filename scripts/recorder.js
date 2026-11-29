@@ -12,6 +12,7 @@
   // Feed 中本次访问所归入的时间点；与它相差不足合并窗口时不再重复读写存储。
   const feedVisitTimes = new Map();
   const pendingFeedTweetIds = new Set();
+  const recordWrites = new Map();
   const requestedPreviewTweetIds = new Set();
   const pendingPreviewTweetIds = new Set();
   const waitingPreviewRequests = new Map();
@@ -57,12 +58,41 @@
       mediaHint: inferRouteMediaHint(href),
       saved: false,
       enriched: false,
-      attempts: 0,
-      record: null
+      preview: null,
+      previewKind: "",
+      attempts: 0
     };
 
     activeSession = session;
     void saveVisit(session);
+  }
+
+  // 同一推文的读改写排队执行：Feed 点击与随后的进入推文页几乎同时保存，并发时后写的会覆盖先写的正文。
+  // buildNext 返回 null 时不写入。
+  function updateStoredRecord(storageKey, buildNext) {
+    const previous = recordWrites.get(storageKey) || Promise.resolve();
+    const operation = previous.then(async () => {
+      const stored = await chrome.storage.local.get(storageKey);
+      const existing = shared.isTweetRecord(stored[storageKey])
+        ? stored[storageKey]
+        : null;
+      const nextRecord = buildNext(existing);
+      if (nextRecord) {
+        await chrome.storage.local.set({ [storageKey]: nextRecord });
+      }
+      return nextRecord;
+    });
+    const settled = operation.then(
+      () => undefined,
+      () => undefined
+    );
+    recordWrites.set(storageKey, settled);
+    void settled.then(() => {
+      if (recordWrites.get(storageKey) === settled) {
+        recordWrites.delete(storageKey);
+      }
+    });
+    return operation;
   }
 
   async function saveVisit(session) {
@@ -70,18 +100,13 @@
     const now = new Date().toISOString();
 
     try {
-      const stored = await chrome.storage.local.get(storageKey);
-      const existing = shared.isTweetRecord(stored[storageKey])
-        ? stored[storageKey]
-        : null;
-      const nextRecord = buildVisitRecord(session, existing, null, now);
-
-      await chrome.storage.local.set({ [storageKey]: nextRecord });
+      await updateStoredRecord(storageKey, (existing) =>
+        buildVisitRecord(session, existing, null, now)
+      );
       if (activeSession !== session) {
         return;
       }
 
-      session.record = nextRecord;
       session.saved = true;
       scheduleEnrichment(session, session.mediaHint ? 180 : 40);
     } catch (error) {
@@ -94,9 +119,7 @@
     const hintedMedia = route.mediaHint ? [route.mediaHint] : [];
     const nextMedia = details?.media?.length
       ? details.media
-      : existingMedia.length
-        ? existingMedia
-        : hintedMedia;
+      : Array.from(new Set([...existingMedia, ...hintedMedia]));
 
     return {
       schemaVersion: shared.RECORD_SCHEMA_VERSION,
@@ -138,62 +161,72 @@
     const routeMedia = session.mediaHint
       ? findVisibleRouteMediaElement(session.mediaHint)
       : null;
-    if (!article && !routeMedia) {
-      if (session.attempts < MAX_ENRICHMENT_ATTEMPTS) {
-        scheduleEnrichment(session, 450);
+    const details = article
+      ? mergeMediaHint(extractTweetDetails(article, session), session.mediaHint)
+      : null;
+    const contentIsReady = Boolean(
+      details && (details.hasTextNode || details.media.length > 0)
+    );
+    // 同一次访问复用进行中或已成功的截图，失败后留给下次重试；大图出现时优先，可接替卡片截图一次。
+    const previewKind = routeMedia ? "media" : contentIsReady ? "card" : "";
+    if (
+      previewKind &&
+      (!session.preview ||
+        (previewKind === "media" && session.previewKind !== "media"))
+    ) {
+      session.previewKind = previewKind;
+      session.preview = routeMedia
+        ? requestPreview(routeMedia, session.id, {
+            replaceExisting: true,
+            forceRefresh: true
+          })
+        : requestPreview(article, session.id, {
+            replaceExisting: hasVisualMedia(details)
+          });
+    }
+    const preview = session.preview;
+    // 等待期间被大图截图接替时，以接替后的结果为准，下次重试再确认。
+    const previewReady = preview
+      ? (await preview) && session.preview === preview
+      : false;
+    if (!previewReady && session.preview === preview) {
+      session.preview = null;
+    }
+
+    // 只有找到推文卡片才有新内容可写；记录已被删除时不再写回。
+    if (article) {
+      const storageKey = shared.makeStorageKey(session.id);
+      try {
+        const nextRecord = await updateStoredRecord(storageKey, (existing) =>
+          existing && {
+            ...existing,
+            handle: details.handle || existing.handle,
+            author: details.author || existing.author,
+            text: details.text || existing.text,
+            language: details.language || existing.language,
+            media: details.media.length ? details.media : existing.media,
+            tweetedAt: details.tweetedAt || existing.tweetedAt
+          }
+        );
+        if (!nextRecord) {
+          session.enriched = true;
+          return;
+        }
+      } catch (error) {
+        console.warn("[XRecall] 补全推文信息失败", error);
+        return;
       }
+    }
+    if (activeSession !== session) {
       return;
     }
 
-    const details = mergeMediaHint(
-      article
-        ? extractTweetDetails(article, session)
-        : createEmptyDetails(session),
-      session.mediaHint
-    );
-    const contentIsReady = details.hasTextNode || details.media.length > 0;
-    const previewTarget = contentIsReady ? article : null;
-    const previewReady = routeMedia
-      ? await requestPreview(routeMedia, session.id, {
-          replaceExisting: true,
-          forceRefresh: true
-        })
-      : previewTarget
-        ? await requestPreview(previewTarget, session.id, {
-            replaceExisting: hasVisualMedia(details)
-          })
-        : false;
-    const storageKey = shared.makeStorageKey(session.id);
-
-    try {
-      // 以存储中的最新记录为底，避免覆盖其他页面期间追加的访问时间。
-      const stored = await chrome.storage.local.get(storageKey);
-      const base = shared.isTweetRecord(stored[storageKey])
-        ? stored[storageKey]
-        : session.record;
-      const nextRecord = {
-        ...base,
-        handle: details.handle || base.handle,
-        author: details.author || base.author,
-        text: details.text || base.text,
-        language: details.language || base.language,
-        media: details.media.length ? details.media : base.media,
-        tweetedAt: details.tweetedAt || base.tweetedAt
-      };
-      await chrome.storage.local.set({ [storageKey]: nextRecord });
-      if (activeSession !== session) {
-        return;
-      }
-
-      session.record = nextRecord;
-      session.enriched =
-        (contentIsReady && previewReady) ||
-        session.attempts >= MAX_ENRICHMENT_ATTEMPTS;
-      if (!session.enriched) {
-        scheduleEnrichment(session, 450);
-      }
-    } catch (error) {
-      console.warn("[XRecall] 补全推文信息失败", error);
+    // 图片查看器里推文卡片常晚于大图出现，截到图后仍要等卡片出现才算补全了作者和正文。
+    session.enriched =
+      (contentIsReady && previewReady) ||
+      session.attempts >= MAX_ENRICHMENT_ATTEMPTS;
+    if (!session.enriched) {
+      scheduleEnrichment(session, 450);
     }
   }
 
@@ -298,18 +331,14 @@
     const now = new Date(nowMs).toISOString();
 
     try {
-      const stored = await chrome.storage.local.get(storageKey);
-      const existing = shared.isTweetRecord(stored[storageKey])
-        ? stored[storageKey]
-        : null;
-      const nextRecord = buildVisitRecord(
-        { ...route, mediaHint: context.mediaHint || "" },
-        existing,
-        details,
-        now
+      const nextRecord = await updateStoredRecord(storageKey, (existing) =>
+        buildVisitRecord(
+          { ...route, mediaHint: context.mediaHint || "" },
+          existing,
+          details,
+          now
+        )
       );
-
-      await chrome.storage.local.set({ [storageKey]: nextRecord });
       // 被合并时以实际保留的时间点为准，避免合并偏差随重复访问向后累积。
       const keptTime = nextRecord.visits
         .map((visit) => Date.parse(visit))
